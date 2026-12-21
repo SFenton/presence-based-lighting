@@ -6782,10 +6782,14 @@ class PresenceBasedLightingCoordinator:
                         )
                         await self._start_entity_off_timer(entity_id, es)
 
-                elif cur in (
-                    EntityAutomationState.SETTLING_OFF,
-                    EntityAutomationState.SETTLING_ON,
-                ) and not self._actuation_is_currently_pending(es):
+                elif (
+                    cur
+                    in (
+                        EntityAutomationState.SETTLING_OFF,
+                        EntityAutomationState.SETTLING_ON,
+                    )
+                    and not self._actuation_is_currently_pending(es)
+                ):
                     if es["actuation"]["status"] == ActuationStatus.FAILED and es[
                         "actuation"
                     ].get("service_key"):
