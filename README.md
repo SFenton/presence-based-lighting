@@ -90,7 +90,7 @@ but manual HomeKit/HA turn-ons then retain their original service data.
 
 - **Room Name**: e.g., "Living Room"
 - **Trigger Sensors**: Fast motion or presence sensors that should turn entities on
-- **Clearing Sensors**: Sensors that must all be clear before entities turn off. When configured, these are the clearing authority; trigger-only sensors can turn entities on but do not veto a clear. PBL auto-fills an exact room-level Area Occupancy Detection / Real Last Changed occupancy status when one exists, so raw trigger sensors can turn lights on quickly without being trusted to clear the room. Leave empty to use the trigger sensors for both activation and clearing.
+- **Clearing Sensors**: Sensors that must all be clear before entities turn off. When configured, these are the clearing authority; trigger-only sensors are edge-triggered primers and will not re-light a cleared, idle room through periodic reconciliation while held on. Sensors listed only here act as hold-only sensors: they never cold-trigger a dark room, but hold active sessions on and rescue clearing/settling-off states. PBL auto-fills an exact room-level Area Occupancy Detection / Real Last Changed occupancy status when one exists, so raw trigger sensors can turn lights on quickly without being trusted to clear the room. Leave empty to use the trigger sensors for both activation and clearing.
 - **Global Turn-Off Delay**: Seconds to wait when presence clears
 
 5. Add entities to control. For each entity:
@@ -107,9 +107,9 @@ Activation-gated entries can also choose how existing occupancy is handled when
 their gate opens:
 
 - **Any occupied trigger** preserves the original catch-up behavior.
-- **Clearing authority occupied** only catches up when the room's authoritative
-  clearing sensor is occupied; trigger-only prelighting still works on a fresh
-  rising edge after the gate is open.
+- **Clearing authority occupied** only catches up when a clearing sensor reports
+  positive occupancy; unavailable or unknown sensors do not trigger catch-up.
+  Trigger-only prelighting still works on a fresh rising edge after the gate is open.
 - **Fresh trigger only** never catches up from already-active sensors.
 
 You can add multiple room configurations - each operates independently.

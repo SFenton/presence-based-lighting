@@ -1925,9 +1925,8 @@ class PresenceBasedLightingCoordinator:
         ):
             return
 
-        occupied = self._is_any_occupied()
         if cur == EntityAutomationState.SETTLING_OFF:
-            if occupied:
+            if self._has_authoritative_occupancy():
                 new_state = (
                     EntityAutomationState.OCCUPIED
                     if self._entry_is_active()
@@ -1937,14 +1936,15 @@ class PresenceBasedLightingCoordinator:
                 new_state = EntityAutomationState.IDLE
             else:
                 new_state = EntityAutomationState.WAITING_FOR_CLEAR
-        elif occupied:
-            new_state = (
-                EntityAutomationState.OCCUPIED
-                if self._entry_is_active()
-                else EntityAutomationState.PENDING_ACTIVATION
-            )
-        else:
-            new_state = EntityAutomationState.IDLE
+        elif cur == EntityAutomationState.SETTLING_ON:
+            if self._is_any_occupied() or self._is_clearing_authority_occupied():
+                new_state = (
+                    EntityAutomationState.OCCUPIED
+                    if self._entry_is_active()
+                    else EntityAutomationState.PENDING_ACTIVATION
+                )
+            else:
+                new_state = EntityAutomationState.IDLE
 
         self._set_entity_state(
             entity_id,
@@ -2241,7 +2241,10 @@ class PresenceBasedLightingCoordinator:
                 if self._cleared_intent_blocked_by_presence(entity_state):
                     return False
         elif intent["desired"] == DesiredState.DETECTED:
-            if not self._is_any_occupied() or not self._are_activation_conditions_met():
+            if (
+                not (self._is_any_occupied() or self._is_clearing_authority_occupied())
+                or not self._are_activation_conditions_met()
+            ):
                 return False
         return True
 
@@ -4763,7 +4766,10 @@ class PresenceBasedLightingCoordinator:
                     ) or self._control_lease_active(eid):
                         continue
                     cur = es["state"]
-                    if cur in (
+                    if cur == EntityAutomationState.IDLE:
+                        if self._entry_is_active() and self._idle_catchup_allowed():
+                            await self._reconcile_entity(eid, es)
+                    elif cur in (
                         EntityAutomationState.CLEARING,
                         EntityAutomationState.WAITING_FOR_CLEAR,
                         EntityAutomationState.SETTLING_OFF,
@@ -4823,7 +4829,10 @@ class PresenceBasedLightingCoordinator:
                             ) or self._control_lease_active(eid):
                                 continue
                             cur = es["state"]
-                            if cur == EntityAutomationState.OCCUPIED:
+                            if cur in (
+                                EntityAutomationState.OCCUPIED,
+                                EntityAutomationState.SETTLING_ON,
+                            ):
                                 # Start off-timer → CLEARING
                                 await self._start_entity_off_timer(eid, es)
                             elif cur == EntityAutomationState.WAITING_FOR_CLEAR:
@@ -6096,10 +6105,14 @@ class PresenceBasedLightingCoordinator:
         """Return true when the configured clearing sensors say the room is clear."""
         return self._are_clearing_sensors_clear()
 
+    def _has_authoritative_occupancy(self) -> bool:
+        """Return true when a trigger and the clearing authority both report on."""
+        return self._is_any_occupied() and self._is_clearing_authority_occupied()
+
     def _activation_catchup_allowed(self) -> bool:
         """Return whether existing occupancy may activate after a gate opens."""
         if not self.entry.data.get(CONF_ACTIVATION_CONDITIONS):
-            return self._is_any_occupied()
+            return self._has_authoritative_occupancy()
         mode = self.entry.data.get(
             CONF_ACTIVATION_CATCHUP_MODE,
             DEFAULT_ACTIVATION_CATCHUP_MODE,
@@ -6107,8 +6120,14 @@ class PresenceBasedLightingCoordinator:
         if mode == ACTIVATION_CATCHUP_NONE:
             return False
         if mode == ACTIVATION_CATCHUP_CLEARING_AUTHORITY:
-            return not self._are_clearing_sensors_clear()
+            return self._is_clearing_authority_occupied()
         return mode == ACTIVATION_CATCHUP_ANY_TRIGGER and self._is_any_occupied()
+
+    def _idle_catchup_allowed(self) -> bool:
+        """Return whether a cleared IDLE entity may re-light from held sensor levels."""
+        return (
+            self._activation_catchup_allowed() and self._has_authoritative_occupancy()
+        )
 
     def _entry_is_active(self) -> bool:
         """Return whether this config entry's activation gate is open."""
@@ -6436,21 +6455,55 @@ class PresenceBasedLightingCoordinator:
 
         cur = entity_state["state"]
         occupied = self._is_any_occupied()
+        clearing_occupied = self._is_clearing_authority_occupied()
         conditions_met = self._are_activation_conditions_met()
         clearing_clear = self._can_clear_room()
+        in_active_state = cur in (
+            EntityAutomationState.OCCUPIED,
+            EntityAutomationState.CLEARING,
+            EntityAutomationState.SETTLING_ON,
+        )
+        current_ha_state = self.hass.states.get(entity_state["config"][CONF_ENTITY_ID])
+        detected_state = entity_state["config"].get(
+            CONF_PRESENCE_DETECTED_STATE, STATE_ON
+        )
+        entity_already_detected = bool(
+            current_ha_state and current_ha_state.state == detected_state
+        )
+        held_by_clearing = clearing_occupied and (
+            in_active_state
+            or (cur == EntityAutomationState.IDLE and entity_already_detected)
+        )
+        effective_occupied = occupied or held_by_clearing
 
-        if occupied and conditions_met:
+        if effective_occupied and conditions_met:
             if cur not in (
                 EntityAutomationState.OCCUPIED,
                 EntityAutomationState.CLEARING,
                 EntityAutomationState.SETTLING_ON,
             ):
                 if (
-                    cur
-                    in (
-                        EntityAutomationState.IDLE,
-                        EntityAutomationState.PENDING_ACTIVATION,
-                    )
+                    cur == EntityAutomationState.IDLE
+                    and not held_by_clearing
+                    and not self._idle_catchup_allowed()
+                ):
+                    if (
+                        self._entry_is_active()
+                        and entity_already_detected
+                        and clearing_clear
+                    ):
+                        self._set_entity_state(
+                            entity_id,
+                            entity_state,
+                            EntityAutomationState.OCCUPIED,
+                            "reconcile: light on but room empty",
+                        )
+                        await self._start_entity_off_timer(entity_id, entity_state)
+                    else:
+                        self._publish_ownership(entity_id, entity_state)
+                    return
+                if (
+                    cur == EntityAutomationState.PENDING_ACTIVATION
                     and not self._activation_catchup_allowed()
                 ):
                     self._cancel_entity_timer(entity_state)
@@ -6474,6 +6527,28 @@ class PresenceBasedLightingCoordinator:
                         False,
                     )
                     return
+                if (
+                    cur == EntityAutomationState.IDLE
+                    and held_by_clearing
+                    and not self._idle_catchup_allowed()
+                ):
+                    self._cancel_entity_timer(entity_state)
+                    self._cancel_entity_actuation(entity_state, "reconcile held light")
+                    self._set_entity_state(
+                        entity_id,
+                        entity_state,
+                        EntityAutomationState.OCCUPIED,
+                        "reconcile: light already on and held by clearing authority",
+                    )
+                    if not entity_already_detected:
+                        await self._apply_service_intent(
+                            entity_id,
+                            entity_state,
+                            CONF_PRESENCE_DETECTED_SERVICE,
+                            IntentReason.PRESENCE,
+                        )
+                    self._publish_ownership(entity_id, entity_state)
+                    return
                 self._cancel_entity_timer(entity_state)
                 self._cancel_entity_actuation(entity_state, "reconcile occupied")
                 self._set_entity_state(
@@ -6492,12 +6567,25 @@ class PresenceBasedLightingCoordinator:
                 if clearing_clear:
                     await self._start_entity_off_timer(entity_id, entity_state)
             else:
-                current_ha_state = self.hass.states.get(
-                    entity_state["config"][CONF_ENTITY_ID]
-                )
-                detected_state = entity_state["config"].get(
-                    CONF_PRESENCE_DETECTED_STATE, STATE_ON
-                )
+                if (
+                    cur
+                    in (
+                        EntityAutomationState.OCCUPIED,
+                        EntityAutomationState.SETTLING_ON,
+                    )
+                    and clearing_clear
+                    and entity_state.get("off_timer") is None
+                ):
+                    await self._start_entity_off_timer(entity_id, entity_state)
+                    return
+                if cur == EntityAutomationState.CLEARING and clearing_occupied:
+                    self._cancel_entity_timer(entity_state)
+                    self._set_entity_state(
+                        entity_id,
+                        entity_state,
+                        EntityAutomationState.OCCUPIED,
+                        "reconcile: clearing authority occupied",
+                    )
                 if current_ha_state and current_ha_state.state != detected_state:
                     _LOGGER.info(
                         "[%s] Reconciliation: occupied but entity is %s, reapplying detected intent",
@@ -6510,7 +6598,7 @@ class PresenceBasedLightingCoordinator:
                         CONF_PRESENCE_DETECTED_SERVICE,
                         IntentReason.PRESENCE,
                     )
-        elif occupied and not conditions_met:
+        elif effective_occupied and not conditions_met:
             # Conditions gate control, not the current physical state. Keep the
             # light unchanged while relinquishing ownership until the gate reopens.
             if cur in (
@@ -6565,16 +6653,9 @@ class PresenceBasedLightingCoordinator:
                 # Check if light is still on despite room being empty (e.g., after
                 # re-enabling presence_allowed). Start the normal off-timer so startup
                 # reconciliation keeps the configured delay semantics.
-                current_ha_state = self.hass.states.get(
-                    entity_state["config"][CONF_ENTITY_ID]
-                )
-                detected_state = entity_state["config"].get(
-                    CONF_PRESENCE_DETECTED_STATE, "on"
-                )
                 if (
                     self._entry_is_active()
-                    and current_ha_state
-                    and current_ha_state.state == detected_state
+                    and entity_already_detected
                     and clearing_clear
                 ):
                     self._set_entity_state(
@@ -6681,15 +6762,25 @@ class PresenceBasedLightingCoordinator:
                                 )
 
                 # CLEARING but timer somehow lost
-                elif (
-                    cur == EntityAutomationState.CLEARING
-                    and es.get("off_timer") is None
-                ):
-                    _LOGGER.warning(
-                        "[%s] Reconciliation: CLEARING but no timer running – restarting timer",
-                        entity_id,
+                elif cur == EntityAutomationState.CLEARING:
+                    presence = getattr(
+                        self,
+                        "_presence_sensors",
+                        set(self.entry.data.get(CONF_PRESENCE_SENSORS, [])),
                     )
-                    await self._start_entity_off_timer(entity_id, es)
+                    clearing = getattr(
+                        self,
+                        "_clearing_sensors",
+                        set(self.entry.data.get(CONF_CLEARING_SENSORS, []) or presence),
+                    )
+                    if clearing != presence and self._is_clearing_authority_occupied():
+                        await self._reconcile_entity(entity_id, es)
+                    elif es.get("off_timer") is None:
+                        _LOGGER.warning(
+                            "[%s] Reconciliation: CLEARING but no timer running – restarting timer",
+                            entity_id,
+                        )
+                        await self._start_entity_off_timer(entity_id, es)
 
                 elif (
                     cur
@@ -6730,20 +6821,23 @@ class PresenceBasedLightingCoordinator:
 
                 # OCCUPIED but room is actually empty and clear conditions are met
                 elif cur == EntityAutomationState.OCCUPIED:
-                    if not self._is_any_occupied() and self._can_clear_room():
+                    if self._can_clear_room():
                         _LOGGER.info(
-                            "[%s] Reconciliation: OCCUPIED but room empty + clear conditions met → starting off-timer",
+                            "[%s] Reconciliation: OCCUPIED but clear conditions met → starting off-timer",
                             entity_id,
                         )
                         await self._start_entity_off_timer(entity_id, es)
-                    elif self._is_any_occupied():
+                    elif (
+                        self._is_any_occupied()
+                        or self._is_clearing_authority_occupied()
+                    ):
                         await self._reconcile_entity(entity_id, es)
 
                 # IDLE but room is occupied (missed a presence event?)
                 elif cur == EntityAutomationState.IDLE:
                     if (
                         self._are_activation_conditions_met()
-                        and self._activation_catchup_allowed()
+                        and self._idle_catchup_allowed()
                     ):
                         _LOGGER.info(
                             "[%s] Reconciliation: IDLE but room occupied + conditions met → OCCUPIED",
